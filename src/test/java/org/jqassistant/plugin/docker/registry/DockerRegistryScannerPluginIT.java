@@ -106,11 +106,16 @@ class DockerRegistryScannerPluginIT extends AbstractPluginIT {
         assertThat(blobs).allMatch(blob -> blob.getSize() > 0);
         assertThat(blobs).allMatch(blob -> blob.getRegistry().equals(registry));
 
+        // Images are created from the Docker specific "Image" field of the configuration, which is not contained in OCI image configurations
         List<DockerImageDescriptor> images = registry.getImages();
-        assertThat(images.size()).isEqualTo(1);
-        DockerImageDescriptor image = images.get(0);
-        assertThat(image.getDigest()).startsWith("sha256:");
-        assertThat(image.getRegistry()).isEqualTo(registry);
+        if (Manifest.MEDIA_TYPE.equals(tagDescriptor.getManifest().getMediaType())) {
+            assertThat(images.size()).isEqualTo(1);
+            DockerImageDescriptor image = images.get(0);
+            assertThat(image.getDigest()).startsWith("sha256:");
+            assertThat(image.getRegistry()).isEqualTo(registry);
+        } else {
+            assertThat(images).isEmpty();
+        }
 
         store.commitTransaction();
     }
