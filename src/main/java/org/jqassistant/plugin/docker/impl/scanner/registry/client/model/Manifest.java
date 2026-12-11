@@ -20,6 +20,10 @@ public class Manifest extends BlobReference {
 
     public static final String MEDIA_TYPE = "application/vnd.docker.distribution.manifest.v2+json";
 
+    public static final String OCI_MEDIA_TYPE = "application/vnd.oci.image.manifest.v1+json";
+
+    public static final List<String> MEDIA_TYPES = List.of(MEDIA_TYPE, OCI_MEDIA_TYPE);
+
     private BlobReference config;
 
     private List<BlobReference> layers;

@@ -31,15 +31,46 @@ import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 import com.buschmais.jqassistant.core.test.plugin.AbstractPluginIT;
 import com.github.dockerjava.api.DockerClient;
+import com.github.dockerjava.api.exception.NotFoundException;
+import com.github.dockerjava.api.model.ExposedPort;
+import com.github.dockerjava.api.model.PortBinding;
+import com.github.dockerjava.api.model.Ports;
 
 import lombok.extern.slf4j.Slf4j;
 
 @Slf4j
-@Testcontainers
+@Testcontainers(disabledWithoutDocker = true)
 class DockerRegistryScannerPluginIT extends AbstractPluginIT {
 
+    /**
+     * System property for the host port the registry container is bound to.
+     * <p>
+     * A fixed port allows declaring the registry as insecure (plain HTTP) for container engines which do not trust localhost registries by default, e.g.
+     * podman via ~/.config/containers/registries.conf:
+     *
+     * <pre>
+     * [[registry]]
+     * location = "localhost:5050"
+     * insecure = true
+     * </pre>
+     */
+    private static final String REGISTRY_PORT_PROPERTY = "jqassistant.docker.it.registry.port";
+
+    private static final int DEFAULT_REGISTRY_PORT = 5050;
+
+    private static final int REGISTRY_CONTAINER_PORT = 5000;
+
+    private static final List<String> LAYER_MEDIA_TYPES = List.of("application/vnd.docker.image.rootfs.diff.tar.gzip",
+            "application/vnd.oci.image.layer.v1.tar+gzip");
+
     @Container
-    public GenericContainer registry = new GenericContainer("registry:latest").withExposedPorts(5000);
+    public GenericContainer<?> registry = new GenericContainer<>("registry:latest").withExposedPorts(REGISTRY_CONTAINER_PORT)
+            .withCreateContainerCmdModifier(cmd -> cmd.getHostConfig()
+                    .withPortBindings(new PortBinding(Ports.Binding.bindPort(getRegistryPort()), new ExposedPort(REGISTRY_CONTAINER_PORT))));
+
+    private static int getRegistryPort() {
+        return Integer.getInteger(REGISTRY_PORT_PROPERTY, DEFAULT_REGISTRY_PORT);
+    }
 
     private DockerClient dockerClient;
 
@@ -71,15 +102,20 @@ class DockerRegistryScannerPluginIT extends AbstractPluginIT {
         List<DockerBlobDescriptor> blobs = registry.getBlobs();
         assertThat(blobs.size()).isEqualTo(2);
         assertThat(blobs).allMatch(blob -> blob.getDigest().startsWith("sha256:"));
-        assertThat(blobs).allMatch(blob -> blob.getMediaType().equals("application/vnd.docker.image.rootfs.diff.tar.gzip"));
+        assertThat(blobs).allMatch(blob -> LAYER_MEDIA_TYPES.contains(blob.getMediaType()));
         assertThat(blobs).allMatch(blob -> blob.getSize() > 0);
         assertThat(blobs).allMatch(blob -> blob.getRegistry().equals(registry));
 
+        // Images are created from the Docker specific "Image" field of the configuration, which is not contained in OCI image configurations
         List<DockerImageDescriptor> images = registry.getImages();
-        assertThat(images.size()).isEqualTo(1);
-        DockerImageDescriptor image = images.get(0);
-        assertThat(image.getDigest()).startsWith("sha256:");
-        assertThat(image.getRegistry()).isEqualTo(registry);
+        if (Manifest.MEDIA_TYPE.equals(tagDescriptor.getManifest().getMediaType())) {
+            assertThat(images.size()).isEqualTo(1);
+            DockerImageDescriptor image = images.get(0);
+            assertThat(image.getDigest()).startsWith("sha256:");
+            assertThat(image.getRegistry()).isEqualTo(registry);
+        } else {
+            assertThat(images).isEmpty();
+        }
 
         store.commitTransaction();
     }
@@ -190,16 +226,35 @@ class DockerRegistryScannerPluginIT extends AbstractPluginIT {
         store.commitTransaction();
     }
 
+    /**
+     * Builds a test image, pushes it to the registry container and removes the local images afterwards.
+     * <p>
+     * All local image references are fully qualified: removing an image by a short name (e.g. "test-repository:latest") is ambiguous for podman, which
+     * may resolve it to another image with the same repository suffix (e.g. "localhost:12345/test-repository:latest").
+     */
     private void createAndPushTestImage(String value, String repository, String tag) throws InterruptedException, ExecutionException {
-        ImageFromDockerfile image = new ImageFromDockerfile(repository + ":" + tag, false).withDockerfileFromBuilder(
+        String localImage = "docker.io/library/" + repository + ":" + tag;
+        String registryRepository = repositoryUrl + "/" + repository;
+        String registryImage = registryRepository + ":" + tag;
+        ImageFromDockerfile image = new ImageFromDockerfile(localImage, false).withDockerfileFromBuilder(
                 builder -> builder.from("alpine:3.2").run("echo", value, ">", "hello.txt").user("helloworld").workDir("/home/helloworld")
                         .cmd("echo", "Hello", value).expose(80, 8080).volume("/data", "/log").label("label1", "value1").label("label2", "value2").build());
-        String imageId = image.get();
-        dockerClient.tagImageCmd(repository + ":" + tag, repositoryUrl + "/" + repository, tag).exec();
-        dockerClient.removeImageCmd(imageId).exec();
-        String repositoryImageId = repositoryUrl + "/" + repository + ":" + tag;
-        dockerClient.pushImageCmd(repositoryImageId).start().awaitCompletion();
-        dockerClient.removeImageCmd(repositoryImageId).exec();
+        try {
+            image.get();
+            dockerClient.tagImageCmd(localImage, registryRepository, tag).exec();
+            dockerClient.pushImageCmd(registryImage).start().awaitCompletion();
+        } finally {
+            removeImage(registryImage);
+            removeImage(localImage);
+        }
+    }
+
+    private void removeImage(String image) {
+        try {
+            dockerClient.removeImageCmd(image).exec();
+        } catch (NotFoundException e) {
+            log.debug("Image '{}' does not exist, skipping removal.", image);
+        }
     }
 
     private DockerRegistryDescriptor scanRegistry() throws MalformedURLException {
@@ -215,7 +270,8 @@ class DockerRegistryScannerPluginIT extends AbstractPluginIT {
         assertThat(manifestDescriptor).isNotNull();
         assertThat(manifestDescriptor.getPreviousManifest()).isNull();
         assertThat(manifestDescriptor.getDigest()).startsWith("sha256:");
-        assertThat(manifestDescriptor.getMediaType()).isEqualTo(Manifest.MEDIA_TYPE);
+        // Docker v2 manifest (e.g. podman, Docker with classic image store) or OCI manifest (e.g. Docker with containerd image store)
+        assertThat(manifestDescriptor.getMediaType()).isIn(Manifest.MEDIA_TYPE, Manifest.OCI_MEDIA_TYPE);
         assertThat(manifestDescriptor.getSize()).isPositive();
         assertThat(manifestDescriptor.getArchitecture()).isNotBlank();
         assertThat(manifestDescriptor.getCreated()).isPositive();
@@ -228,21 +284,21 @@ class DockerRegistryScannerPluginIT extends AbstractPluginIT {
     private void verifyDockerConfig(DockerConfigDescriptor dockerConfig) {
         assertThat(dockerConfig).isNotNull();
         assertThat(dockerConfig.isArgsEscaped()).isNotEqualTo(Boolean.FALSE); // either null or true
-        assertThat(dockerConfig.isAttachStderr()).isFalse();
-        assertThat(dockerConfig.isAttachStdin()).isFalse();
-        assertThat(dockerConfig.isAttachStdout()).isFalse();
+        // Docker specific settings are not contained in OCI image configurations, i.e. either null or false
+        assertThat(dockerConfig.isAttachStderr()).isNotEqualTo(Boolean.TRUE);
+        assertThat(dockerConfig.isAttachStdin()).isNotEqualTo(Boolean.TRUE);
+        assertThat(dockerConfig.isAttachStdout()).isNotEqualTo(Boolean.TRUE);
         assertThat(dockerConfig.getCmd()).isEqualTo(new String[] { "echo", "Hello", "Earth" });
-        assertThat(dockerConfig.getDomainName()).isEmpty();
+        assertThat(dockerConfig.getDomainName()).isNullOrEmpty();
         String[] env = dockerConfig.getEnv();
         assertThat(env).hasSize(1);
         assertThat(env[0]).startsWith("PATH");
         assertThat(dockerConfig.getExposedPorts()).isEqualTo(new String[] { "80/tcp", "8080/tcp" });
         Map<String, String> labels = dockerConfig.getLabels().stream().collect(toMap(label -> label.getName(), label -> label.getValue()));
         assertThat(labels).containsEntry("label1", "value1").containsEntry("label2", "value2");
-        assertThat(dockerConfig.getHostName()).isNotNull();
-        assertThat(dockerConfig.isOpenStdin()).isFalse();
-        assertThat(dockerConfig.isStdinOnce()).isFalse();
-        assertThat(dockerConfig.isTty()).isFalse();
+        assertThat(dockerConfig.isOpenStdin()).isNotEqualTo(Boolean.TRUE);
+        assertThat(dockerConfig.isStdinOnce()).isNotEqualTo(Boolean.TRUE);
+        assertThat(dockerConfig.isTty()).isNotEqualTo(Boolean.TRUE);
         assertThat(dockerConfig.getUser()).isEqualTo("helloworld");
         assertThat(dockerConfig.getWorkingDir()).isEqualTo("/home/helloworld");
         assertThat(dockerConfig.getVolumes()).isEqualTo(new String[] { "/data", "/log" });
