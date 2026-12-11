@@ -32,6 +32,9 @@ import org.testcontainers.junit.jupiter.Testcontainers;
 import com.buschmais.jqassistant.core.test.plugin.AbstractPluginIT;
 import com.github.dockerjava.api.DockerClient;
 import com.github.dockerjava.api.exception.NotFoundException;
+import com.github.dockerjava.api.model.ExposedPort;
+import com.github.dockerjava.api.model.PortBinding;
+import com.github.dockerjava.api.model.Ports;
 
 import lombok.extern.slf4j.Slf4j;
 
@@ -39,8 +42,32 @@ import lombok.extern.slf4j.Slf4j;
 @Testcontainers
 class DockerRegistryScannerPluginIT extends AbstractPluginIT {
 
+    /**
+     * System property for the host port the registry container is bound to.
+     * <p>
+     * A fixed port allows declaring the registry as insecure (plain HTTP) for container engines which do not trust localhost registries by default, e.g.
+     * podman via ~/.config/containers/registries.conf:
+     *
+     * <pre>
+     * [[registry]]
+     * location = "localhost:5050"
+     * insecure = true
+     * </pre>
+     */
+    private static final String REGISTRY_PORT_PROPERTY = "jqassistant.docker.it.registry.port";
+
+    private static final int DEFAULT_REGISTRY_PORT = 5050;
+
+    private static final int REGISTRY_CONTAINER_PORT = 5000;
+
     @Container
-    public GenericContainer registry = new GenericContainer("registry:latest").withExposedPorts(5000);
+    public GenericContainer<?> registry = new GenericContainer<>("registry:latest").withExposedPorts(REGISTRY_CONTAINER_PORT)
+            .withCreateContainerCmdModifier(cmd -> cmd.getHostConfig()
+                    .withPortBindings(new PortBinding(Ports.Binding.bindPort(getRegistryPort()), new ExposedPort(REGISTRY_CONTAINER_PORT))));
+
+    private static int getRegistryPort() {
+        return Integer.getInteger(REGISTRY_PORT_PROPERTY, DEFAULT_REGISTRY_PORT);
+    }
 
     private DockerClient dockerClient;
 
