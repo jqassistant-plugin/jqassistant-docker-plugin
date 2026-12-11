@@ -39,7 +39,7 @@ import com.github.dockerjava.api.model.Ports;
 import lombok.extern.slf4j.Slf4j;
 
 @Slf4j
-@Testcontainers
+@Testcontainers(disabledWithoutDocker = true)
 class DockerRegistryScannerPluginIT extends AbstractPluginIT {
 
     /**
@@ -59,6 +59,9 @@ class DockerRegistryScannerPluginIT extends AbstractPluginIT {
     private static final int DEFAULT_REGISTRY_PORT = 5050;
 
     private static final int REGISTRY_CONTAINER_PORT = 5000;
+
+    private static final List<String> LAYER_MEDIA_TYPES = List.of("application/vnd.docker.image.rootfs.diff.tar.gzip",
+            "application/vnd.oci.image.layer.v1.tar+gzip");
 
     @Container
     public GenericContainer<?> registry = new GenericContainer<>("registry:latest").withExposedPorts(REGISTRY_CONTAINER_PORT)
@@ -99,7 +102,7 @@ class DockerRegistryScannerPluginIT extends AbstractPluginIT {
         List<DockerBlobDescriptor> blobs = registry.getBlobs();
         assertThat(blobs.size()).isEqualTo(2);
         assertThat(blobs).allMatch(blob -> blob.getDigest().startsWith("sha256:"));
-        assertThat(blobs).allMatch(blob -> blob.getMediaType().equals("application/vnd.docker.image.rootfs.diff.tar.gzip"));
+        assertThat(blobs).allMatch(blob -> LAYER_MEDIA_TYPES.contains(blob.getMediaType()));
         assertThat(blobs).allMatch(blob -> blob.getSize() > 0);
         assertThat(blobs).allMatch(blob -> blob.getRegistry().equals(registry));
 
@@ -262,7 +265,8 @@ class DockerRegistryScannerPluginIT extends AbstractPluginIT {
         assertThat(manifestDescriptor).isNotNull();
         assertThat(manifestDescriptor.getPreviousManifest()).isNull();
         assertThat(manifestDescriptor.getDigest()).startsWith("sha256:");
-        assertThat(manifestDescriptor.getMediaType()).isEqualTo(Manifest.MEDIA_TYPE);
+        // Docker v2 manifest (e.g. podman, Docker with classic image store) or OCI manifest (e.g. Docker with containerd image store)
+        assertThat(manifestDescriptor.getMediaType()).isIn(Manifest.MEDIA_TYPE, Manifest.OCI_MEDIA_TYPE);
         assertThat(manifestDescriptor.getSize()).isPositive();
         assertThat(manifestDescriptor.getArchitecture()).isNotBlank();
         assertThat(manifestDescriptor.getCreated()).isPositive();
@@ -275,21 +279,21 @@ class DockerRegistryScannerPluginIT extends AbstractPluginIT {
     private void verifyDockerConfig(DockerConfigDescriptor dockerConfig) {
         assertThat(dockerConfig).isNotNull();
         assertThat(dockerConfig.isArgsEscaped()).isNotEqualTo(Boolean.FALSE); // either null or true
-        assertThat(dockerConfig.isAttachStderr()).isFalse();
-        assertThat(dockerConfig.isAttachStdin()).isFalse();
-        assertThat(dockerConfig.isAttachStdout()).isFalse();
+        // Docker specific settings are not contained in OCI image configurations, i.e. either null or false
+        assertThat(dockerConfig.isAttachStderr()).isNotEqualTo(Boolean.TRUE);
+        assertThat(dockerConfig.isAttachStdin()).isNotEqualTo(Boolean.TRUE);
+        assertThat(dockerConfig.isAttachStdout()).isNotEqualTo(Boolean.TRUE);
         assertThat(dockerConfig.getCmd()).isEqualTo(new String[] { "echo", "Hello", "Earth" });
-        assertThat(dockerConfig.getDomainName()).isEmpty();
+        assertThat(dockerConfig.getDomainName()).isNullOrEmpty();
         String[] env = dockerConfig.getEnv();
         assertThat(env).hasSize(1);
         assertThat(env[0]).startsWith("PATH");
         assertThat(dockerConfig.getExposedPorts()).isEqualTo(new String[] { "80/tcp", "8080/tcp" });
         Map<String, String> labels = dockerConfig.getLabels().stream().collect(toMap(label -> label.getName(), label -> label.getValue()));
         assertThat(labels).containsEntry("label1", "value1").containsEntry("label2", "value2");
-        assertThat(dockerConfig.getHostName()).isNotNull();
-        assertThat(dockerConfig.isOpenStdin()).isFalse();
-        assertThat(dockerConfig.isStdinOnce()).isFalse();
-        assertThat(dockerConfig.isTty()).isFalse();
+        assertThat(dockerConfig.isOpenStdin()).isNotEqualTo(Boolean.TRUE);
+        assertThat(dockerConfig.isStdinOnce()).isNotEqualTo(Boolean.TRUE);
+        assertThat(dockerConfig.isTty()).isNotEqualTo(Boolean.TRUE);
         assertThat(dockerConfig.getUser()).isEqualTo("helloworld");
         assertThat(dockerConfig.getWorkingDir()).isEqualTo("/home/helloworld");
         assertThat(dockerConfig.getVolumes()).isEqualTo(new String[] { "/data", "/log" });

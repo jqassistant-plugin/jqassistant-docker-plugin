@@ -133,7 +133,9 @@ public class DockerRegistryScannerPlugin extends AbstractScannerPlugin<URL, Dock
             manifestDescriptor.setArchitecture(content.getArchitecture());
             manifestDescriptor.setOs(content.getOs());
             manifestDescriptor.setDockerVersion(content.getDockerVersion());
-            manifestDescriptor.setCreated(content.getCreated().toInstant().toEpochMilli());
+            if (content.getCreated() != null) {
+                manifestDescriptor.setCreated(content.getCreated().toInstant().toEpochMilli());
+            }
             manifestDescriptor.setDockerConfig(scanConfig(content.getConfig(), DockerConfigDescriptor.class, imageDescriptorCache, context));
             manifestDescriptor
                     .setDockerContainerConfig(scanConfig(content.getContainerConfig(), DockerContainerConfigDescriptor.class, imageDescriptorCache, context));
