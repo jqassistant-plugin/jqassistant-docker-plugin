@@ -31,6 +31,7 @@ import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 import com.buschmais.jqassistant.core.test.plugin.AbstractPluginIT;
 import com.github.dockerjava.api.DockerClient;
+import com.github.dockerjava.api.exception.NotFoundException;
 
 import lombok.extern.slf4j.Slf4j;
 
@@ -190,16 +191,35 @@ class DockerRegistryScannerPluginIT extends AbstractPluginIT {
         store.commitTransaction();
     }
 
+    /**
+     * Builds a test image, pushes it to the registry container and removes the local images afterwards.
+     * <p>
+     * All local image references are fully qualified: removing an image by a short name (e.g. "test-repository:latest") is ambiguous for podman, which
+     * may resolve it to another image with the same repository suffix (e.g. "localhost:12345/test-repository:latest").
+     */
     private void createAndPushTestImage(String value, String repository, String tag) throws InterruptedException, ExecutionException {
-        ImageFromDockerfile image = new ImageFromDockerfile(repository + ":" + tag, false).withDockerfileFromBuilder(
+        String localImage = "docker.io/library/" + repository + ":" + tag;
+        String registryRepository = repositoryUrl + "/" + repository;
+        String registryImage = registryRepository + ":" + tag;
+        ImageFromDockerfile image = new ImageFromDockerfile(localImage, false).withDockerfileFromBuilder(
                 builder -> builder.from("alpine:3.2").run("echo", value, ">", "hello.txt").user("helloworld").workDir("/home/helloworld")
                         .cmd("echo", "Hello", value).expose(80, 8080).volume("/data", "/log").label("label1", "value1").label("label2", "value2").build());
-        String imageId = image.get();
-        dockerClient.tagImageCmd(repository + ":" + tag, repositoryUrl + "/" + repository, tag).exec();
-        dockerClient.removeImageCmd(imageId).exec();
-        String repositoryImageId = repositoryUrl + "/" + repository + ":" + tag;
-        dockerClient.pushImageCmd(repositoryImageId).start().awaitCompletion();
-        dockerClient.removeImageCmd(repositoryImageId).exec();
+        try {
+            image.get();
+            dockerClient.tagImageCmd(localImage, registryRepository, tag).exec();
+            dockerClient.pushImageCmd(registryImage).start().awaitCompletion();
+        } finally {
+            removeImage(registryImage);
+            removeImage(localImage);
+        }
+    }
+
+    private void removeImage(String image) {
+        try {
+            dockerClient.removeImageCmd(image).exec();
+        } catch (NotFoundException e) {
+            log.debug("Image '{}' does not exist, skipping removal.", image);
+        }
     }
 
     private DockerRegistryDescriptor scanRegistry() throws MalformedURLException {
